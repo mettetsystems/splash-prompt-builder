@@ -17,9 +17,11 @@ You need **Python 3.11 or later**, **Node.js 22.12 or later with npm**, and a cu
 From the repository directory on Linux or macOS:
 
 ```sh
-python3 scripts/setup.py --dev
-python3 scripts/start.py
+make setup
+make start
 ```
+
+`make start` runs Splash in the background. Use `make stop` to stop it. To use a different port, run `make start PORT=8001` and `make stop PORT=8001`.
 
 On Windows, use PowerShell:
 
@@ -28,7 +30,7 @@ py -3 scripts/setup.py --dev
 py -3 scripts/start.py
 ```
 
-Open **http://127.0.0.1:8000**. Stop the server with Ctrl+C. No account or API key is required. Creating projects, editing, imports, history, and merges work before a model is installed. Enrichment and branches become available after a successful model load; there is no automatic mock fallback.
+Open **http://127.0.0.1:8000**. No account or API key is required. Creating projects, editing, imports, history, and merges work before a model is installed. Enrichment and branches become available after a successful model load; there is no automatic mock fallback.
 
 If port 8000 is busy, choose another port. To keep this checkout's data in a specific directory:
 

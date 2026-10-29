@@ -1,12 +1,18 @@
 PYTHON ?= python3
 VENV_PYTHON := .venv/bin/python
 
-.PHONY: setup build run dev-backend dev-frontend test latency audit package-macos
+.PHONY: setup start stop build run dev-backend dev-frontend test latency audit package-macos
 
 setup:
-	$(PYTHON) -m venv .venv
-	$(VENV_PYTHON) -m pip install -r backend/requirements-dev.txt
-	npm --prefix frontend ci
+	$(PYTHON) scripts/setup.py
+
+PORT ?= 8000
+
+start:
+	$(VENV_PYTHON) scripts/start.py --background --port $(PORT)
+
+stop:
+	$(VENV_PYTHON) scripts/stop.py --port $(PORT)
 
 build:
 	npm --prefix frontend run build
