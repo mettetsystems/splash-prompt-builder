@@ -140,7 +140,10 @@ class Providers:
         return result
 
     async def request(self, provider, url):
-        if time.monotonic() < self.next_request.get(provider, 0):
+        delay = self.next_request.get(provider, 0) - time.monotonic()
+        if 0 < delay <= 1:
+            await asyncio.sleep(delay)
+        elif delay > 1:
             raise ValueError(f"{provider} is cooling down after a request or provider limit.")
         self.next_request[provider] = time.monotonic() + 1
         try:
@@ -162,12 +165,13 @@ class Providers:
                 url = "https://api.semanticscholar.org/graph/v1/paper/search?" + urlencode({"query": query, "limit": 5, "fields": "title,url,abstract,year,externalIds"})
                 body, _, _ = await self.request(provider, url)
                 return [evidence(r["title"], r["url"], r.get("abstract") or "", provider,
-                                 "abstract" if r.get("abstract") else "metadata", year=r.get("year")) for r in json.loads(body).get("data", [])]
+                                 "abstract" if r.get("abstract") else "metadata", year=r.get("year"), doi=(r.get("externalIds") or {}).get("DOI"),
+                                 publication_type="preprint" if (r.get("externalIds") or {}).get("ArXiv") else "unknown") for r in json.loads(body).get("data", [])]
             if provider == "crossref":
                 url = "https://api.crossref.org/works?" + urlencode({"query.bibliographic": query, "rows": 5})
                 body, _, _ = await self.request(provider, url)
                 return [evidence((r.get("title") or ["Untitled"])[0], r.get("URL", ""), clean_html(r.get("abstract")), provider,
-                                 "abstract" if r.get("abstract") else "metadata", doi=r.get("DOI")) for r in json.loads(body)["message"]["items"]]
+                                 "abstract" if r.get("abstract") else "metadata", doi=r.get("DOI"), publication_type="preprint" if r.get("subtype") == "preprint" else r.get("type", "unknown")) for r in json.loads(body)["message"]["items"]]
             if self.scholar_blocked:
                 raise ValueError("Google Scholar blocked automated access. Use another provider; restart the tool server to retry.")
             if time.monotonic() - self.last_scholar < 60:

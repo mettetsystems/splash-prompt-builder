@@ -364,7 +364,7 @@ FastAPI hosts one persistent bundled MCP server over stdio through the [official
 | `search_official_docs` | Search the supported documentation domains | Coding/research, when enabled |
 | `fetch_source` | Fetch a public page or text PDF with provenance | Coding/research, when enabled |
 
-Inference, database mutations, and merge confirmation stay in the application. Generated search calls are validated against schemas and agent permissions. A malformed plan gets one repair attempt, then deterministic retrieval. MCP failures appear as unavailable research and do not prevent local editing or model-only refinement; local context retrieval has an in-process fallback.
+Inference, database mutations, and merge confirmation stay in the application. Generated search calls are validated against schemas and agent permissions. A malformed gap diagnosis falls back to clearly labeled exploratory queries. Invalid assessments remain unassessed, and generated additions without an exact supporting quotation are withheld. MCP failures appear as unavailable research and do not prevent local editing or model-only refinement; local context retrieval has an in-process fallback.
 
 The host validates public destinations and every redirect, rejects private/local IPs and nonstandard ports, and pins requests to a validated address. Retrieved material is treated as evidence, never as authorization. There are no arbitrary third-party MCP servers or autonomous code execution tools.
 
@@ -372,7 +372,9 @@ The host validates public destinations and every redirect, rejects private/local
 
 Research is opt-in per coding/research project. Once enabled, the active visible project samples changed prompts about every ten seconds. Unchanged input is skipped, and only one research job per project runs at a time. **Research now** can request another cycle explicitly.
 
-Each cycle has at most **two searches and three source fetches**, with provider timeouts/backoff and a two-minute cycle deadline. Editing cancels obsolete project jobs. Active enrichment has priority over research generation. Public results are cached in the tool process for 24 hours, up to 500 entries; the cache is shared but uploaded context is not placed in it.
+Each cycle diagnoses up to **three knowledge, retrieval, or reasoning gaps**, runs two provider searches per gap, and permits **one follow-up round for at most two unresolved gaps** (at most ten searches and three source fetches), with provider timeouts/backoff and a two-minute cycle deadline. Editing cancels obsolete project jobs. Active enrichment has priority over research generation. Public results are cached in the tool process for 24 hours, up to 500 entries; the cache is shared but uploaded context is not placed in it.
+
+The saved **Gap assessment** under Research suggestions shows questions, evidence coverage, follow-up results, provider errors, and excluded draft characters. DOI, URL, and normalized title matching deduplicate papers; relevant verbatim passages retain abstract/full-text and publication-type labels. Unknown publication status is not assumed to be peer reviewed. Model assessments are provisional; exact quote checks establish provenance, not semantic truth. Suggestions carry a gap type, rationale, and supporting passage and still require explicit acceptance. This implements a bounded search loop with existing models and providers, not DLLM-Searcher training or R4T.
 
 Providers:
 

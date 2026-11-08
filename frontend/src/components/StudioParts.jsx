@@ -10,7 +10,7 @@ export const stamp = value => new Date(value).toLocaleString([], { dateStyle:'me
 export const DialogError = createContext('')
 export function SourceLink({ source }) {
   const url=safeUrl(source.url)
-  return <div className="source"><span className="tag">{source.level?.replaceAll('_',' ')}</span>{url?<a href={url} target="_blank" rel="noreferrer">{source.title} ↗</a>:<span>{source.title}</span>}<small>{source.provider}</small></div>
+  return <div className="source"><span className="tag">{source.level?.replaceAll('_',' ')}</span>{url?<a href={url} target="_blank" rel="noreferrer">{source.title} ↗</a>:<span>{source.title}</span>}<small>{source.provider}{source.publication_type && ` · ${source.publication_type}`}{source.doi && ` · DOI: ${source.doi}`}</small></div>
 }
 export function Diff({parts}) {
   return <div className="diff" aria-label="Prompt comparison">{parts.map((p,i)=><React.Fragment key={i}>{p.kind==='equal'?p.before:<>{p.before&&<del>{p.before}</del>}{p.after&&<ins>{p.after}</ins>}</>}</React.Fragment>)}</div>
