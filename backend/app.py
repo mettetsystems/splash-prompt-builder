@@ -22,6 +22,7 @@ from backend.models import ModelService
 from backend.mcp_host import ToolHost
 from backend.agents import Agents
 from backend.api import router, project_socket
+from backend.endpoints import discover_endpoints
 
 MAX_PROMPT_LENGTH = 8000
 MAX_MESSAGE_BYTES = 100_000
@@ -36,16 +37,32 @@ async def lifespan(application):
     state.tools = ToolHost(state.store.directory)
     state.agents = Agents(state.store, state.models, state.tools)
     state.jobs, state.job_results, state.downloads, state.sockets = {}, {}, {}, {}
+    state.downloads = state.store.config("model_downloads") or {}
     state.background = set()
     state.tools.start()
     configured = state.store.config("model")
-    if configured:
-        if configured.get("model") in {"compact", "dream", "llada"}:
-            configured = {"model": "qwen3.5:4b", "context": 4096}
-            state.store.set_config("model", configured)
+    # Older Ollama configurations lacked a source marker. Reconnect only;
+    # never treat their catalog name as a diffusion checkpoint or auto-load it.
+    if configured and not configured.get('source') and configured.get('model', '').startswith(('qwen3.5:', 'gemma4:')):
+        from backend.ollama import OllamaClient
+        configured = {**configured, 'source': 'ollama', 'base_url': OllamaClient().base_url + '/v1'}
+    state.endpoints = []
+    if configured and os.environ.get("SPLASH_SKIP_MODEL_LOAD") == "1":
+        state.models.status.update(model=configured["model"], config=configured,
+            notice="Automatic model loading skipped for this session. Load a model in Model & hardware when ready.")
+    elif configured and configured.get('source') in ('endpoint', 'ollama'):
         task = asyncio.create_task(state.models.load(configured))
         state.background.add(task)
         task.add_done_callback(state.background.discard)
+    else:
+        state.endpoints = await asyncio.to_thread(discover_endpoints)
+        if state.endpoints:
+            state.models.status.update(config=configured or {},
+                notice='A local model server is running. Would you like to use its endpoint? Open Model & hardware to choose. Automatic local loading is paused.')
+        elif configured:
+            task = asyncio.create_task(state.models.load(configured))
+            state.background.add(task)
+            task.add_done_callback(state.background.discard)
     yield
     for task in list(state.jobs.values()) + list(state.background):
         task.cancel()
@@ -124,7 +141,7 @@ class PromptUpdate(BaseModel):
 @app.get("/healthz")
 async def health_check():
     runtime = getattr(app.state, "models", None)
-    return {"status": "healthy", "engine": "ollama", "version": "2.0.0",
+    return {"status": "healthy", "engine": "diffusion", "version": "2.0.0",
             "model": runtime.status if runtime else {"state": "unloaded"}}
 
 
@@ -196,7 +213,4 @@ app.mount("/assets", StaticFiles(directory=DIST / "assets", check_dir=False), na
 
 if __name__ == "__main__":
     import uvicorn
-    # One server process owns the shared model worker; extra workers would each
-    # initialize their own application state and compete for accelerator memory.
-    uvicorn.run("backend.app:app", host="127.0.0.1", port=8000,
-                ws_max_size=MAX_MESSAGE_BYTES, access_log=False)
+    uvicorn.run("backend.app:app", host="127.0.0.1", port=43827, ws_max_size=MAX_MESSAGE_BYTES)

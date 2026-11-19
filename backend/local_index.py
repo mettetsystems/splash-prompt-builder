@@ -2,7 +2,7 @@
 from pathlib import Path
 from typing import TypedDict
 
-from backend.models import EMBEDDING_MODEL
+from backend.ollama import EMBEDDING_MODEL
 
 
 class IndexState(TypedDict, total=False):
@@ -25,9 +25,17 @@ def _collection(root, project_id):
 
 
 async def _embed(models, texts):
-    response = await models.request("POST", "/api/embed", json={"model": EMBEDDING_MODEL, "input": texts,
-        "options": {"num_gpu": 0}})
-    return response.json()["embeddings"]
+    import psutil
+    if psutil.virtual_memory().available < 2 * 2**30:
+        raise ValueError("Local embeddings need at least 2 GiB of available system memory.")
+    vectors = []
+    for offset in range(0, len(texts), 32):
+        response = await models.request("POST", "/api/embed", json={"model": EMBEDDING_MODEL,
+            "input": texts[offset:offset+32], "options": {"num_gpu": 0}, "keep_alive": 0})
+        vectors.extend(response.json()["embeddings"])
+    if len(vectors) != len(texts):
+        raise ValueError("Ollama returned an incomplete embedding batch.")
+    return vectors
 
 
 def _graph(index_node):
@@ -44,11 +52,6 @@ async def index_documents(root, project_id, documents, models):
         import chromadb
         client = chromadb.PersistentClient(path=str(root / "vector-index"))
         name = "project_" + project_id
-        try:
-            client.delete_collection(name)
-        except Exception:
-            pass
-        collection = client.get_or_create_collection(name, metadata={"hnsw:space": "cosine"})
         chunks = []
         for document in documents:
             for page in document["pages"]:
@@ -59,8 +62,13 @@ async def index_documents(root, project_id, documents, models):
                         chunks.append({"id": f"{document['id']}:{page['page']}:{offset}",
                             "text": piece, "name": document["name"], "page": page["page"],
                             "document_id": document["id"]})
+        vectors = await _embed(models, [item["text"] for item in chunks]) if chunks else []
+        try:
+            client.delete_collection(name)
+        except Exception:
+            pass
+        collection = client.get_or_create_collection(name, metadata={"hnsw:space": "cosine"})
         if chunks:
-            vectors = await _embed(models, [item["text"] for item in chunks])
             collection.upsert(ids=[x["id"] for x in chunks], documents=[x["text"] for x in chunks],
                 embeddings=vectors, metadatas=[{k: x[k] for k in ("name", "page", "document_id")} for x in chunks])
         return {"project_id": project_id, "indexed": len(chunks)}
@@ -124,7 +132,12 @@ def directory_documents(directory, recursive=False):
 
 
 def remove_index(root, project_id):
-    import chromadb
+    if not (root / "vector-index").exists():
+        return False
+    try:
+        import chromadb
+    except ImportError:
+        return False
     client = chromadb.PersistentClient(path=str(root / "vector-index"))
     try:
         client.delete_collection("project_" + project_id)
@@ -134,7 +147,12 @@ def remove_index(root, project_id):
 
 
 def index_status(root, project_id):
-    import chromadb
+    if not (root / "vector-index").exists():
+        return {"ready": False, "chunks": 0}
+    try:
+        import chromadb
+    except ImportError:
+        return {"ready": False, "chunks": 0, "error": "Install the backend requirements to use local indexing."}
     client = chromadb.PersistentClient(path=str(root / "vector-index"))
     try:
         collection = client.get_collection("project_" + project_id)

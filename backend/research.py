@@ -1,10 +1,10 @@
 """Read-only evidence retrieval. Public responses are cached; private context is scoped."""
+import math
 import asyncio
 import io
 import html
 import ipaddress
 import json
-import math
 import re
 import socket
 import time
@@ -16,8 +16,8 @@ from bs4 import BeautifulSoup
 
 from backend.storage import uid, now
 
-OFFICIAL_HOSTS = ("docs.python.org", "developer.mozilla.org", "typescriptlang.org", "react.dev", "nodejs.org",
-                  "docs.rs", "doc.rust-lang.org", "go.dev", "docs.github.com", "gutenberg.org", "arxiv.org", "zenodo.org")
+OFFICIAL_HOSTS = ("arxiv.org", "gutenberg.org", "zenodo.org", "docs.python.org", "developer.mozilla.org", "typescriptlang.org", "react.dev", "nodejs.org",
+                  "docs.rs", "doc.rust-lang.org", "go.dev", "learn.microsoft.com", "docs.github.com")
 
 
 def clean_html(text):
@@ -115,7 +115,7 @@ def retrieve_context(project, query, limit=4):
         scores.append((score, chunk))
     ranked = [chunk for score, chunk in sorted(scores, key=lambda pair: pair[0], reverse=True) if score > 0]
     selected = ranked[:limit]
-    return {"passages": selected, "total_passages": len(chunks), "excluded_passages": max(0, len(chunks)-len(selected)), "ranking": "bm25"}
+    return {"passages": selected, "total_passages": len(chunks), "excluded_passages": max(0, len(chunks)-len(selected)), "ranking": "bm25", "total_characters": sum(len(c["text"]) for c in chunks)}
 
 
 def evidence(title, url, text, provider, level="abstract", **extras):

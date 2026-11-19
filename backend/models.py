@@ -2,64 +2,72 @@
 import asyncio
 import gc
 import importlib.util
-import ipaddress
 import json
+import logging
 import multiprocessing as mp
 import os
 from pathlib import Path
 import platform
 import queue
-import re
 import shutil
 import subprocess
+import sys
 import time
-from urllib.parse import urlsplit
 
 from backend.storage import data_directory
+from backend.ollama import OllamaClient
 
-OLLAMA_URL = os.environ.get("SPLASH_OLLAMA_URL", "http://127.0.0.1:11434")
-
-# Approximate quantized download/runtime footprints from Ollama's public catalog.
-# Runtime compatibility is checked against free memory with an additional reserve.
-OLLAMA_CATALOG = {
-    "qwen3.5:4b": {"name": "Qwen3.5 4B", "download_gb": 3.4, "ram_gb": 6, "context": 32768, "cpu_default": True},
-    "qwen3.5:9b": {"name": "Qwen3.5 9B", "download_gb": 6.6, "ram_gb": 9, "context": 32768},
-    "qwen3.5:27b": {"name": "Qwen3.5 27B", "download_gb": 17, "ram_gb": 22, "context": 32768},
-    "gemma4:26b": {"name": "Gemma4 26B", "download_gb": 16, "ram_gb": 21, "context": 32768},
-    "qwen3.5:35b": {"name": "Qwen3.5 35B", "download_gb": 22, "ram_gb": 28, "context": 32768},
-    "qwen3.5:122b": {"name": "Qwen3.5 122B", "download_gb": 81, "ram_gb": 96, "context": 32768},
-}
-EMBEDDING_MODEL = "embeddinggemma:300m"
+logger = logging.getLogger(__name__)
 
 
-def select_ollama_model(gpus, available_ram_gb, manual=None):
-    """Choose the largest catalog model that fits free VRAM (with 20% reserve)."""
-    if manual:
-        if manual not in OLLAMA_CATALOG:
-            raise ValueError("Choose a supported Ollama model from the catalog.")
-        return manual
-    candidates = []
-    eligible = [item for item in gpus if gpu_supports_large_models(item.get("name", ""))]
-    gpu = max(eligible, key=lambda item: item.get("free_mb", 0), default=None)
-    if gpu:
-        free_gb = gpu.get("free_mb", 0) / 1024
-        for model, info in OLLAMA_CATALOG.items():
-            if info["ram_gb"] * 0.8 <= free_gb and info["ram_gb"] <= available_ram_gb:
-                candidates.append(model)
-    if candidates:
-        return max(candidates, key=lambda model: OLLAMA_CATALOG[model]["ram_gb"])
-    if available_ram_gb < OLLAMA_CATALOG["qwen3.5:4b"]["ram_gb"]:
-        raise ValueError("No supported Ollama model fits the available system memory.")
-    return "qwen3.5:4b"
+def cuda_memory_preflight(config, torch):
+    """Estimate load headroom before reading weights; this is not a context-fit guarantee."""
+    device = config.get("device", "cpu")
+    if not device.startswith("cuda"):
+        return None
+    # Query the actual logical device in this worker, including CUDA_VISIBLE_DEVICES.
+    free, total = torch.cuda.mem_get_info(device)
+    gib = 2**30
+    if config.get("offload"):
+        from accelerate.utils import convert_file_size_to_int
+        weights = convert_file_size_to_int(config.get("gpu_memory", "6GiB"))
+        basis = "the configured GPU offload budget"
+    else:
+        from backend.checkpoints import inspect_local
+        checked = inspect_local(config["path"], config["model"])
+        metadata = json.loads((Path(config["path"]) / "config.json").read_text(encoding="utf-8"))
+        stored_dtype = str(metadata.get("dtype", metadata.get("torch_dtype", "bfloat16"))).removeprefix("torch.")
+        stored_bytes = {"float32": 4, "float64": 8, "float16": 2, "bfloat16": 2}.get(stored_dtype, 2)
+        weights = checked["weight_gb"] * 1e9
+        if not metadata.get("quantization_config"):
+            weights *= 2 / stored_bytes  # CUDA adapters use 16-bit weights.
+            if config.get("quantize"):
+                # NF4 also retains unquantized layers, scales, and loading buffers.
+                weights *= .35
+        basis = "checkpoint size and " + ("NF4 overhead" if config.get("quantize") else "16-bit weights")
+    required = int(weights + max(.75 * gib, weights * .1))
+    report = {"device": device, "free_gib": round(free / gib, 2), "total_gib": round(total / gib, 2),
+              "estimated_required_gib": round(required / gib, 2), "basis": basis}
+    if free < required:
+        raise RuntimeError(
+            f"Not enough free GPU memory on {device} ({torch.cuda.get_device_name(device)}): "
+            f"{free / gib:.1f} GiB free of {total / gib:.1f} GiB; estimated load requirement "
+            f"{required / gib:.1f} GiB including headroom, based on {basis}. "
+            "No checkpoint weights were loaded. Free memory in other GPU applications, or choose a smaller "
+            "model or another device in Model & hardware, then retry. The editor remains available. "
+            "Reducing context alone will not make the model weights fit.")
+    return report
 
 
-def gpu_supports_large_models(name):
-    match = re.search(r"\bRTX\s*(\d{4})\b", name, re.I)
-    return bool(match and int(match.group(1)) >= 2070)
+def release_model_memory():
+    # Run outside exception handlers: tracebacks can retain a partially built model.
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 # Match the PCI ordering used by the hardware scanner instead of CUDA's speed ordering.
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-
 
 def configure_torch_runtime(torch, device):
     """Keep CPU math pools bounded and enable fast NVIDIA math where supported."""
@@ -95,6 +103,37 @@ CATALOG = {
 }
 
 
+def decoded_generation(tokenizer, tokens, max_tokens):
+    eos = tokenizer.eos_token_id
+    eos_ids = eos if isinstance(eos, list) else [eos] if eos is not None else []
+    message_ends = []
+    # The bundled chat templates end assistant turns with these tokens, which
+    # are distinct from end-of-text. Do not decode a subsequent hallucinated
+    # turn or label a completed assistant message as a truncated response.
+    if hasattr(tokenizer, 'convert_tokens_to_ids') and hasattr(tokenizer, 'convert_ids_to_tokens'):
+        for marker in ('<|im_end|>', '<|role_end|>'):
+            token = tokenizer.convert_tokens_to_ids(marker)
+            if isinstance(token, int) and tokenizer.convert_ids_to_tokens(token) == marker:
+                message_ends.append(token)
+    stop = next((i for i, token in enumerate(tokens) if token in eos_ids + message_ends), None)
+    end_kind = 'message_end' if stop is not None and tokens[stop] in message_ends else 'eos'
+    generated = len(tokens)
+    if stop is not None:
+        tokens = tokens[:stop]
+    masked = getattr(tokenizer, 'mask_token_id', None) in tokens
+    truncated = masked or (stop is None and generated >= max_tokens)
+    return {'text': tokenizer.decode(tokens, skip_special_tokens=True).strip(), 'output_tokens': len(tokens),
+            'max_output_tokens': max_tokens, 'truncated': truncated,
+            'stop_reason': 'masked' if masked else end_kind if stop is not None else 'length' if truncated else 'stopped'}
+
+
+def generation_schedule(model, steps, max_tokens, quality_mode='quality'):
+    if model == 'llada':
+        return {'threshold': .7 if quality_mode == 'quality' else .5,
+                'editing_threshold': .5 if quality_mode == 'quality' else 0, 'max_post_steps': 16}
+    return {'steps': max(steps, (max_tokens + 1) // 2) if quality_mode == 'quality' else steps}
+
+
 def hardware():
     import psutil
     result = {"os": platform.system(), "machine": platform.machine(), "cpu": platform.processor() or platform.machine(),
@@ -118,21 +157,18 @@ def hardware():
     for gpu in result["gpus"]:
         old = float(gpu["capability"]) < 7.5
         result["profiles"].append({"device": f"cuda:{gpu['index']}", "label": gpu["name"],
-            "runtime": "Ollama GPU acceleration" if gpu_supports_large_models(gpu["name"]) else "CPU profile for this GPU class",
-            "candidates": ([key for key, model in OLLAMA_CATALOG.items() if key != "qwen3.5:4b"
-                            and gpu["free_mb"] >= model["ram_gb"] * 0.8 * 1024
-                            and result["available_ram_gb"] >= model["ram_gb"]]
-                           if gpu_supports_large_models(gpu["name"]) else ["qwen3.5:4b"]),
+            "runtime": "Legacy NVIDIA / PyTorch 2.14.1 CUDA 12.6 (setup --profile nvidia-legacy)" if old else "Modern CUDA (setup --profile nvidia)",
+            "candidates": [key for key, model in CATALOG.items() if key == "compact" or gpu["free_mb"] > model["download_gb"] * 1100],
             "verified": False})
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         result["profiles"].append({
             "device": "mps", "label": "Apple Metal",
             "runtime": "Unverified until a load check passes; CPU remains available",
-            "candidates": ["qwen3.5:4b"], "verified": False,
+            "candidates": ["compact"], "verified": False,
         })
         if not result["gpus"]:
             result["gpu_status"] = "Apple GPU present; Metal execution is unverified until a load check passes"
-    result["profiles"].append({"device": "cpu", "label": "CPU · slower updates", "candidates": ["qwen3.5:4b"], "verified": False})
+    result["profiles"].append({"device": "cpu", "label": "CPU · slower updates", "candidates": ["compact"], "verified": False})
     return result
 
 
@@ -149,21 +185,18 @@ class DiffusionAdapter:
         self.info = CATALOG[self.key]
         self.device = config.get("device", "cpu")
         self.steps = int(config.get("steps", 64))
+        self.quality_mode = config.get('quality_mode', 'quality')
         path = config["path"]
         self.context = min(int(config.get("context", self.info["context"])), self.info["context"])
         if self.device.startswith("cuda") and not torch.cuda.is_available():
             raise RuntimeError("CUDA is unavailable to this process. Choose CPU or check GPU permissions/runtime.")
         if self.device == "mps" and not torch.backends.mps.is_available():
             raise RuntimeError("Metal execution is unavailable. Choose CPU.")
+        self.memory_check = cuda_memory_preflight(config, torch)
         dtype = torch.float32 if self.device == "cpu" else torch.float16
         if self.device.startswith("cuda") and torch.cuda.get_device_capability(self.device)[0] >= 8:
             dtype = torch.bfloat16
-        # SDPA selects the best supported attention kernel (including Flash
-        # Attention on recent CUDA GPUs). LLaDA's compatibility mask requires eager;
-        # MPS keeps eager until its attention path is qualified across releases.
-        attention = "eager" if self.key == "llada" or self.device == "mps" else "sdpa"
-        kwargs = dict(local_files_only=True, trust_remote_code=True, torch_dtype=dtype,
-                      attn_implementation=attention)
+        kwargs = dict(local_files_only=True, trust_remote_code=True, dtype=dtype, attn_implementation="eager")
         if config.get("quantize"):
             if not self.device.startswith("cuda"):
                 raise ValueError("NF4 requires a verified CUDA runtime in this release.")
@@ -217,6 +250,7 @@ class DiffusionAdapter:
         ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
                                             return_tensors="pt", enable_thinking=False).to(self.device)
         max_tokens = min(max_tokens, self.context // 2)
+        schedule = generation_schedule(self.key, self.steps, max_tokens, self.quality_mode)
         if ids.shape[1] + max_tokens > self.context:
             raise ValueError(f"Context budget exceeded: {ids.shape[1]} input + {max_tokens} output > {self.context}. Split the input or reduce context.")
         def check(*args):
@@ -228,7 +262,7 @@ class DiffusionAdapter:
             torch.cuda.reset_peak_memory_stats(self.device)
         with torch.inference_mode():
             if self.key == "dream":
-                output = model.diffusion_generate(ids, max_new_tokens=max_tokens, steps=self.steps, temperature=0,
+                output = model.diffusion_generate(ids, max_new_tokens=max_tokens, steps=schedule['steps'], temperature=0,
                     alg="entropy", generation_tokens_hook_func=check)
                 output = output[:, ids.shape[1]:]
             elif self.key == "llada":
@@ -236,7 +270,7 @@ class DiffusionAdapter:
                 hook = model.get_decoder().register_forward_pre_hook(lambda *_: check())
                 try:
                     output = model.generate(inputs=ids, gen_length=max_tokens, block_length=32,
-                        threshold=0.5, editing_threshold=0, temperature=0, eos_early_stop=True)
+                        **schedule, temperature=0, eos_early_stop=True)
                 finally:
                     hook.remove()
             else:
@@ -249,7 +283,7 @@ class DiffusionAdapter:
                 for block in range(blocks):
                     start = ids.shape[1] + block * block_size
                     end = min(start + block_size, output.shape[1])
-                    steps = min(end - start, max(1, self.steps // blocks))
+                    steps = min(end - start, max(1, schedule['steps'] // blocks))
                     for step in range(steps):
                         check()
                         logits = model(output, use_cache=False).logits[:, start:end, :].float()
@@ -264,13 +298,10 @@ class DiffusionAdapter:
                             output[:, start:end].scatter_(1, chosen, predicted.gather(1, chosen))
                 output = output[:, ids.shape[1]:]
         check()
-        tokens = output[0].tolist()
-        eos = tokenizer.eos_token_id
-        if eos is not None and eos in tokens:
-            tokens = tokens[:tokens.index(eos)]
-        text = tokenizer.decode(tokens, skip_special_tokens=True).strip()
-        return {"text": text, "latency_ms": round((time.perf_counter() - started) * 1000),
-                "input_tokens": ids.shape[1], "output_tokens": output.shape[1], "context_limit": self.context,
+        decoded = decoded_generation(tokenizer, output[0].tolist(), max_tokens)
+        return {**decoded, "latency_ms": round((time.perf_counter() - started) * 1000),
+                "input_tokens": ids.shape[1], "context_limit": self.context,
+                "quality_mode": self.quality_mode, "schedule": schedule,
                 "peak_vram_mb": round(torch.cuda.max_memory_allocated(self.device) / 2**20) if self.device.startswith("cuda") else None}
 
     def sections(self, text, system, suffix, max_tokens):
@@ -301,127 +332,242 @@ class DiffusionAdapter:
             offset = end
         return {"sections": sections, "input_budget": budget, "context_limit": self.context}
 
+    def plan_review(self, text, system, references):
+        from backend.enrichment import plan_review
+        return plan_review(self.tokenizer, self.context, text, system, references)
+
 
 def worker_main(inbox, outbox, cancel):
+    import signal
+
+    def shutdown(signum, frame):
+        # Let multiprocessing's finalizers release child-owned semaphores when
+        # a slow checkpoint load needs to be interrupted during app shutdown.
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    try:
+        run_worker(inbox, outbox, cancel)
+    finally:
+        for channel in (inbox, outbox):
+            channel.cancel_join_thread()
+            channel.close()
+
+
+def run_worker(inbox, outbox, cancel):
     adapter = None
     while True:
         job = inbox.get()
         if job is None:
             return
+        failure = None
         try:
             if job["op"] == "load":
                 adapter = None
-                gc.collect()
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                release_model_memory()
                 adapter = DiffusionAdapter(job["config"])
                 result = adapter.generate([{"role": "user", "content": "Rewrite as a clear instruction: Explain caching briefly."}], cancel, 64)
                 if not result["text"].strip():
                     raise ValueError("The execution check returned no text. Choose another model or diffusion schedule.")
                 result["loaded"] = True
+                result["memory_check"] = adapter.memory_check
             elif job["op"] == "sections":
                 if adapter is None:
                     raise RuntimeError("Load a diffusion model first.")
                 result = adapter.sections(job["text"], job["system"], job["suffix"], job["max_tokens"])
+            elif job["op"] == "plan_review":
+                if adapter is None:
+                    raise RuntimeError("Load a diffusion model first.")
+                result = adapter.plan_review(job["text"], job["system"], job["references"])
             else:
                 if adapter is None:
                     raise RuntimeError("Select and load a model in Model settings.")
                 result = adapter.generate(job["messages"], cancel, job.get("max_tokens", 256))
             outbox.put({"ok": True, **result})
         except Exception as exc:
-            outbox.put({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            failure = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if failure is not None:
+            if job["op"] == "load":
+                adapter = None
+            # Clear traceback-held tensors and allocator caches before reporting failure.
+            release_model_memory()
+            outbox.put(failure)
 
 
 class ModelService:
     def __init__(self):
+        context = mp.get_context("spawn")
+        self.inbox, self.outbox, self.cancel = context.Queue(), context.Queue(), context.Event()
+        self.process = None
         self.lock = asyncio.Lock()
-        self.status = {"state": "unloaded", "model": None, "engine": "ollama", "error": None}
+        self.sequence = 0
+        self.status = {"state": "unloaded", "model": None, "engine": "diffusion", "error": None}
         self.active_priority = 100
-
-    @property
-    def base_url(self):
-        parsed = urlsplit(OLLAMA_URL)
-        host = parsed.hostname or ""
-        try:
-            loopback = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            loopback = host.casefold() == "localhost"
-        if parsed.scheme != "http" or not loopback or parsed.username or parsed.password:
-            raise ValueError("Splash only connects to Ollama on this computer over HTTP loopback.")
-        return OLLAMA_URL.rstrip("/")
+        self.closed = False
+        self.endpoint = None
+        self.endpoint_request = None
 
     async def request(self, method, path, **kwargs):
-        import httpx
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=3), trust_env=False) as client:
-            response = await client.request(method, self.base_url + path, **kwargs)
-            response.raise_for_status()
-            return response
+        return await OllamaClient().request(method, path, **kwargs)
 
     async def inspect(self):
-        try:
-            response = await self.request("GET", "/api/tags")
-            tags = {item["name"] for item in response.json().get("models", [])}
-            self.status.update(available=True, installed=True, installed_models=sorted(tags), error=None)
-        except Exception as exc:
-            if self.status.get("state") == "ready":
-                self.status["state"] = "error"
-            self.status.update(available=False, installed=shutil.which("ollama") is not None,
-                               installed_models=[], error=f"Ollama is not responding at {self.base_url}: {exc}")
-        self.status["engine"] = "ollama"
-        return self.status
+        return await OllamaClient().inspect()
 
-    async def load(self, config):
-        async with self.lock:
-            self.status.update(state="loading", engine="ollama", model=config["model"], config=config)
+    def invalidate(self):
+        self.sequence += 1
+        self.cancel.set()
+        if self.endpoint_request and not self.endpoint_request.done():
+            self.endpoint_request.cancel()
+
+    async def exchange(self, payload):
+        if not self.process or not self.process.is_alive():
+            if self.process is not None:
+                self.process.join(timeout=1)
+                self.inbox.close()
+                self.outbox.close()
+                context = mp.get_context("spawn")
+                self.inbox, self.outbox, self.cancel = context.Queue(), context.Queue(), context.Event()
+            if payload["op"] != "load":
+                self.status.update(state="error", error="The inference process exited. Reload the model.")
+                raise RuntimeError(self.status["error"])
+            self.process = mp.get_context("spawn").Process(target=worker_main, args=(self.inbox, self.outbox, self.cancel), daemon=True)
+            self.process.start()
+        self.cancel.clear()
+        self.inbox.put(payload)
+        started = time.monotonic()
+        while True:
             try:
-                result = await self.request("POST", "/api/chat", json={
-                    "model": config["model"], "messages": [{"role": "user", "content": "Rewrite this as a clear instruction: Explain caching briefly."}],
-                    "stream": False, "options": {"num_ctx": config.get("context", 4096), "num_predict": 64, "temperature": 0,
-                        **({"num_gpu": 0} if config.get("cpu_only") else {})},
-                    "keep_alive": "10m"})
-                text = result.json().get("message", {}).get("content", "").strip()
-                if not text:
-                    raise RuntimeError("Ollama returned an empty execution check.")
-                await self.request("POST", "/api/embed", json={"model": EMBEDDING_MODEL, "input": "intent check", "options": {"num_gpu": 0}})
-                self.status.update(state="ready", qualification={"loaded": True, "text": text,
-                                    "latency_ms": result.json().get("total_duration", 0) // 1_000_000}, error=None)
+                return self.outbox.get_nowait()
+            except queue.Empty:
+                if not self.process.is_alive():
+                    self.status.update(state="error", error="The inference process exited. Reload the model.")
+                    raise RuntimeError("The inference process exited. Reload the model.")
+                if time.monotonic() - started > 600:
+                    self.process.terminate()
+                    raise RuntimeError("Inference exceeded ten minutes. Use a smaller model or shorter input.")
+                await asyncio.sleep(.05)
+
+    async def load(self, config, *, explicit_ollama_load=False):
+        self.invalidate()
+        async with self.lock:
+            external = config.get('source') in ('endpoint', 'ollama')
+            self.status = {"state": "loading", "engine": config.get("source") if external else "diffusion", "model": config["model"], "config": config}
+            try:
+                self.endpoint = None
+                if external:
+                    from backend.endpoint_model import EndpointModel
+                    await self.stop_worker()
+                    if config.get('source') == 'ollama':
+                        from backend.ollama_model import OllamaModel
+                        adapter = OllamaModel(config)
+                        if explicit_ollama_load:
+                            await adapter.load()
+                    else:
+                        adapter = EndpointModel(config)
+                    result = await adapter.verify()
+                    self.endpoint = adapter
+                    self.status['config'] = adapter.config
+                else:
+                    result = await self.exchange({"op": "load", "config": config})
+                    if not result["ok"]:
+                        raise RuntimeError(result["error"])
+                self.status.update(state="ready", qualification=result, error=None)
             except Exception as exc:
                 self.status.update(state="error", error=str(exc))
+                logger.error("Model load failed; the editor remains available: %s", exc)
         return self.status
 
     async def generate(self, messages, max_tokens=256, priority=0):
         if self.status["state"] != "ready":
-            raise RuntimeError("No Ollama model is ready. Open Model & hardware settings to select and load one.")
+            raise RuntimeError("No model is ready. Open Model settings to load and check one.")
         if priority > self.active_priority:
             raise InterruptedError("Background inference deferred while editing")
+        self.invalidate()
+        ticket = self.sequence
         async with self.lock:
+            if ticket != self.sequence:
+                raise InterruptedError("Generation superseded")
             self.active_priority = priority
+            external = self.endpoint is not None
+            task = asyncio.create_task(self.endpoint.generate(messages, max_tokens) if external else
+                self.exchange({"op": "generate", "messages": messages, "max_tokens": max_tokens}))
+            if external:
+                self.endpoint_request = task
             try:
-                config = self.status.get("config", {})
-                started = time.perf_counter()
-                response = await self.request("POST", "/api/chat", json={"model": self.status["model"],
-                    "messages": messages, "stream": False, "options": {"num_ctx": config.get("context", 4096),
-                    "num_predict": max_tokens, "temperature": 0, **({"num_gpu": 0} if config.get("cpu_only") else {})}})
-                payload = response.json()
-                result = {"text": payload.get("message", {}).get("content", "").strip(),
-                          "latency_ms": round((time.perf_counter()-started)*1000),
-                          "input_tokens": payload.get("prompt_eval_count"), "output_tokens": payload.get("eval_count"),
-                          "context_limit": config.get("context", 4096)}
-                if not result["text"]:
-                    raise RuntimeError("Ollama returned an empty response.")
+                result = await asyncio.shield(task)
+                if ticket != self.sequence:
+                    raise InterruptedError("Generation superseded")
+                if not result["ok"]:
+                    raise RuntimeError(result["error"])
                 self.status["last_generation"] = {k:v for k,v in result.items() if k != "text"}
                 return result
+            except asyncio.CancelledError:
+                if external:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                else:
+                    self.cancel.set()
+                    await task  # Drain the worker result before another request owns the queue.
+                raise
             finally:
+                if self.endpoint_request is task:
+                    self.endpoint_request = None
                 self.active_priority = 100
 
     async def sections(self, text, system, suffix="", max_tokens=256):
+        result = await self.plan({"op":"sections", "text":text, "system":system, "suffix":suffix, "max_tokens":max_tokens})
+        return result["sections"]
+
+    async def plan_review(self, text, system, references):
+        return await self.plan({"op":"plan_review", "text":text, "system":system, "references":references})
+
+    async def plan(self, payload):
         if self.status["state"] != "ready":
-            raise RuntimeError("Load an Ollama model first.")
-        # Keep sentences intact; the cap is generous relative to prompt limits.
-        import re
-        spans = list(re.finditer(r".+?(?:[.!?。！？]+(?=\s|$)|\n+|$)", text, re.S))
-        return [{"text": match.group(), "start": match.start(), "end": match.end()} for match in spans if match.group().strip()]
+            raise RuntimeError("Load a diffusion model first.")
+        async with self.lock:
+            if self.endpoint:
+                if payload['op'] == 'sections':
+                    return self.endpoint.sections(payload['text'], payload['system'], payload['suffix'], payload['max_tokens'])
+                return self.endpoint.plan_review(payload['text'], payload['system'], payload['references'])
+            task = asyncio.create_task(self.exchange(payload))
+            try:
+                result = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+            if not result["ok"]:
+                raise RuntimeError(result["error"])
+            return result
+
+    async def stop_worker(self):
+        if self.process and self.process.is_alive():
+            self.inbox.put(None)
+            await asyncio.to_thread(self.process.join, 3)
+            if self.process.is_alive():
+                self.process.terminate()
+                await asyncio.to_thread(self.process.join, 2)
+            if self.process.is_alive():
+                self.process.kill()
+                await asyncio.to_thread(self.process.join, 2)
+        if self.process and not self.process.is_alive():
+            self.process.close()
+            self.process = None
+            for channel in (self.inbox, self.outbox):
+                channel.cancel_join_thread()
+                channel.close()
+            context = mp.get_context('spawn')
+            self.inbox, self.outbox, self.cancel = context.Queue(), context.Queue(), context.Event()
 
     async def close(self):
-        return None
+        if self.closed:
+            return
+        self.closed = True
+        self.invalidate()
+        await self.stop_worker()
+        self.endpoint = None
+        for channel in (self.inbox, self.outbox):
+            channel.cancel_join_thread()
+            channel.close()
+        self.process = self.inbox = self.outbox = self.cancel = None
+        self.status.update(state="unloaded")
