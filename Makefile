@@ -5,6 +5,17 @@ ARGS ?=
 .PHONY: setup start stop build run dev-backend dev-frontend test latency audit package-macos
 
 setup:
+<<<<<<< HEAD
+	$(PYTHON) scripts/setup.py
+
+PORT ?= 8000
+
+start:
+	$(VENV_PYTHON) scripts/start.py --background --port $(PORT)
+
+stop:
+	$(VENV_PYTHON) scripts/stop.py --port $(PORT)
+=======
 	$(PYTHON) scripts/setup.py --dev $(ARGS)
 
 start:
@@ -12,6 +23,7 @@ start:
 
 stop:
 	$(PYTHON) scripts/stop.py $(ARGS)
+>>>>>>> 4fe02f0277aa886c1cfa7080ad96f174d222dcbc
 
 build:
 	npm --prefix frontend run build

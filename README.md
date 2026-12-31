@@ -19,10 +19,13 @@ You need **Python 3.11 or later**, **Node.js 22.12 or later with npm**, and a cu
 From the repository directory on Linux or macOS:
 
 ```sh
-python3 scripts/setup.py --dev
-python3 scripts/start.py
+make setup
+make start
 ```
 
+<<<<<<< HEAD
+`make start` runs Splash in the background. Use `make stop` to stop it. To use a different port, run `make start PORT=8001` and `make stop PORT=8001`.
+=======
 If Make is installed, the same commands are available as:
 
 ```sh
@@ -36,6 +39,7 @@ Pass script options with `ARGS`, for example `make setup ARGS="--profile editor"
 `make start ARGS="--no-model --port 43828"`, or `make stop ARGS="--port 43828"`.
 `make start` runs in the foreground and uses the launcher's existing-instance checks.
 You can override the Python command with `PYTHON=python3.12`.
+>>>>>>> 4fe02f0277aa886c1cfa7080ad96f174d222dcbc
 
 On Windows, use PowerShell:
 
@@ -44,7 +48,11 @@ py -3 scripts/setup.py --dev
 py -3 scripts/start.py
 ```
 
+<<<<<<< HEAD
+Open **http://127.0.0.1:8000**. No account or API key is required. Creating projects, editing, imports, history, and merges work before a model is installed. Enrichment and branches become available after a successful model load; there is no automatic mock fallback.
+=======
 Open **http://127.0.0.1:43827**. Stop a foreground server with Ctrl+C in the terminal that started it. The launcher checks the port first: if Splash is already running, it prints the existing URL and exits without starting another server or loading another model. No account or API key is required. Creating projects, editing, imports, history, and merges work before a model is installed. Enrichment and branches become available after a successful model load; there is no automatic mock fallback.
+>>>>>>> 4fe02f0277aa886c1cfa7080ad96f174d222dcbc
 
 If port 43827 is busy, choose another port. To keep this checkout's data in a specific directory:
 
