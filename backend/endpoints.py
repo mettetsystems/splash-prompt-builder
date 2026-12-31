@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 
-DEFAULT_URLS = tuple(f'http://127.0.0.1:{port}/v1' for port in (11434, 1234, 8000, 8080, 5000))
+DEFAULT_URLS = tuple(f'http://127.0.0.1:{port}/v1' for port in (8088, 11434, 1234, 8000, 8080, 5000))
 
 
 def normalize_url(value):

@@ -25,8 +25,20 @@ def choose_endpoint(found, args):
         print(f"Model server found: {server['base_url']} ({server['provider']})")
         if server.get('notice'):
             print(server['notice'])
-    if args.local_model or not found:
+    if args.local_model:
         return None, False
+    if not found:
+        # Default auto install uses the central Junction endpoint even before it is listening.
+        # An explicit hardware profile, or --local-model, keeps the optional local runtime.
+        if args.profile == "auto":
+            return {'source': 'endpoint', 'base_url': 'http://127.0.0.1:8088/v1', 'model': 'junctions/auto',
+                    'provider': 'openai-compatible', 'context': args.endpoint_context}, True
+        return None, args.profile == "editor"
+    if not args.endpoint:
+        junction = [(s, m) for s, m in choices if s['base_url'].endswith(':8088/v1') and m['id'] == 'junctions/auto']
+        if len(junction) == 1:
+            server, model = junction[0]
+            return endpoint_config(server, model['id'], args.endpoint_context), True
     if args.endpoint:
         matching = [(s, m) for s, m in choices if not args.endpoint_model or m['id'] == args.endpoint_model]
         if len(matching) == 1:
@@ -99,7 +111,7 @@ def main(argv=None, root=None):
         if args.endpoint and not found:
             raise ValueError('No compatible model server responded at --endpoint. No local runtime was installed.')
         if args.check:
-            check_profile = 'editor' if found and not args.local_model and (args.endpoint or args.profile == 'auto') else args.profile
+            check_profile = 'editor' if not args.local_model and args.profile == 'auto' else args.profile
             report = deps.check_dependencies(root, check_profile, args.level, args.quantize and check_profile != 'editor')
             report['endpoints'] = found
             if args.json:

@@ -82,12 +82,14 @@ Linux and macOS support the normal launcher and direct Uvicorn commands, includi
 
 ### Reuse an existing model endpoint
 
-Setup scans loopback ports **11434, 1234, 8000, 8080, and 5000** using read-only model-list requests. When it finds a server, the terminal asks whether to use one of its models, install a separate local runtime, or install just the editor. No detection request generates text, downloads weights, or loads a model. Without terminal input, discovery of a server defaults to editor-only installation until you choose in the app; `--local-model` explicitly opts into local runtime installation.
+Setup scans loopback ports **8088, 11434, 1234, 8000, 8080, and 5000** using read-only model-list requests. The default chat endpoint is vLLM Junction at `http://127.0.0.1:8088/v1`, model `junctions/auto`. `--local-model` remains the optional local Transformers install. When it finds a server, the terminal asks whether to use one of its models, install a separate local runtime, or install just the editor. No detection request generates text, downloads weights, or loads a model. Without terminal input, discovery of a server defaults to editor-only installation until you choose in the app; `--local-model` explicitly opts into local runtime installation.
+
+If you plan to run multiple tools concurrently, consider using a Model as a Service, such as the central vLLM Junction endpoint at http://127.0.0.1:8088, instead of loading multiple individually managed models.
 
 For Project Maya, vLLM, llama.cpp, or another server exposing OpenAI-compatible model listings and chat completions, supply its actual URL and served model ID:
 
 ```sh
-python3 scripts/setup.py --endpoint http://127.0.0.1:8000/v1 --endpoint-model MODEL_ID
+python3 scripts/setup.py --endpoint http://127.0.0.1:8088/v1 --endpoint-model junctions/auto
 python3 scripts/start.py
 ```
 

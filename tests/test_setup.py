@@ -181,22 +181,22 @@ class SetupWorkflowTests(unittest.TestCase):
 
     def test_initial_setup_installs_torch_and_adapters_for_detected_hardware(self):
         cases = [
-            (hardware(), "cpu", "2.14.1+cpu", []),
-            (hardware([gpu()]), "nvidia-legacy", "2.14.1+cu126", []),
-            (hardware([gpu("RTX 2070", 7.5, 8)]), "nvidia", "2.14.1+cu130", []),
-            (hardware([gpu("RTX 5090", 12.0, 32)]), "nvidia", "2.14.1+cu130", ["--quantize"]),
-            (hardware([gpu()], system="Windows", machine="amd64"), "nvidia-legacy", "2.14.1+cu126", []),
-            (hardware(system="Darwin", machine="arm64"), "metal", "2.14.1", []),
+            (hardware(), "cpu", "2.14.1+cpu", ["--local-model"]),
+            (hardware([gpu()]), "nvidia-legacy", "2.14.1+cu126", ["--local-model"]),
+            (hardware([gpu("RTX 2070", 7.5, 8)]), "nvidia", "2.14.1+cu130", ["--local-model"]),
+            (hardware([gpu("RTX 5090", 12.0, 32)]), "nvidia", "2.14.1+cu130", ["--local-model", "--quantize"]),
+            (hardware([gpu()], system="Windows", machine="amd64"), "nvidia-legacy", "2.14.1+cu126", ["--local-model"]),
+            (hardware(system="Darwin", machine="arm64"), "metal", "2.14.1", ["--local-model"]),
         ]
         for hw, profile, version, args in cases:
             with self.subTest(profile=profile, hardware=hw):
                 state = probe(cuda={"nvidia": "13.0", "nvidia-legacy": "12.6"}.get(profile))
-                good = report(profile, quantize=bool(args), state=state, hw=hw)
+                good = report(profile, quantize="--quantize" in args, state=state, hw=hw)
                 missing = copy.deepcopy(state)
                 missing["packages"].pop("torch")
                 missing.pop("torch")
                 missing["devices"] = []
-                before = report(profile, quantize=bool(args), state=missing, hw=hw)
+                before = report(profile, quantize="--quantize" in args, state=missing, hw=hw)
                 code, install, check, create, output, _, python = self.run_setup(args, hw, [before, good])
                 commands = [call.args[0] for call in install.call_args_list]
                 torch_command = next(command for command in commands if f"torch=={version}" in command)
@@ -206,18 +206,29 @@ class SetupWorkflowTests(unittest.TestCase):
                 else:
                     self.assertNotIn("--index-url", torch_command)
                 self.assertTrue(any(str(c[-1]).endswith("requirements-models.txt") for c in commands))
-                self.assertEqual(any("bitsandbytes==0.50.2" in c for c in commands), bool(args))
+                self.assertEqual(any("bitsandbytes==0.50.2" in c for c in commands), "--quantize" in args)
                 self.assertEqual(code, 0)
                 self.assertIn("model runtime are ready", output)
                 self.assertEqual(check.call_count, 2)
                 self.assertEqual(check.call_args.args[1], profile)
                 create.assert_called_once_with(python.parents[1], with_pip=True)
 
+    def test_default_setup_selects_junction_without_local_runtime(self):
+        good = report("editor", hw=hardware())
+        code, install, check, _, output, _, _ = self.run_setup([], hardware(), [good])
+        self.assertEqual(code, 0)
+        self.assertEqual(check.call_args.args[1], "editor")
+        commands = [call.args[0] for call in install.call_args_list]
+        self.assertFalse(any("requirements-models.txt" in str(arg) or str(arg).startswith("torch==")
+                             for command in commands for arg in command))
+        self.assertIn("junctions/auto", output)
+        self.assertIn("http://127.0.0.1:8088/v1", output)
+
     def test_default_setup_fails_when_runtime_verification_fails(self):
         state = probe()
         state["devices"][0].update(ok=False, error="no kernel image is available")
         bad = report(state=state)
-        code, _, check, _, output, errors, _ = self.run_setup([], hardware([gpu()]), [bad, bad])
+        code, _, check, _, output, errors, _ = self.run_setup(["--local-model"], hardware([gpu()]), [bad, bad])
         self.assertEqual(code, 1)
         self.assertEqual(check.call_count, 2)
         self.assertNotIn("Run: python scripts/start.py", output)
@@ -225,7 +236,7 @@ class SetupWorkflowTests(unittest.TestCase):
 
     def test_default_setup_replaces_wrong_torch_build(self):
         wrong = report(state=probe(cuda="13.0"))
-        code, install, _, _, _, _, _ = self.run_setup([], hardware([gpu()]), [wrong, report()], existing=True)
+        code, install, _, _, _, _, _ = self.run_setup(["--local-model"], hardware([gpu()]), [wrong, report()], existing=True)
         self.assertEqual(code, 0)
         self.assertTrue(any("torch==2.14.1+cu126" in call.args[0] for call in install.call_args_list))
 
@@ -245,7 +256,7 @@ class SetupWorkflowTests(unittest.TestCase):
         failure = subprocess.CalledProcessError(1, "pip")
         # App pip install, npm ci/build, then the PyTorch installation fails.
         code, _, check, _, output, errors, _ = self.run_setup(
-            [], hardware([gpu()]), [report(state={})], install_error=[None, None, None, failure])
+            ["--local-model"], hardware([gpu()]), [report(state={})], install_error=[None, None, None, failure])
         self.assertEqual(code, 1)
         self.assertEqual(check.call_count, 1)
         self.assertNotIn("Run: python scripts/start.py", output)
@@ -258,7 +269,7 @@ class SetupWorkflowTests(unittest.TestCase):
              patch.object(setup.deps, "check_dependencies", return_value=report(state=state)), \
              patch.object(setup.venv, "create") as create, patch.object(setup.subprocess, "run") as install, \
              contextlib.redirect_stdout(io.StringIO()) as output:
-            code = setup.main(["--check", "--json"], ROOT)
+            code = setup.main(["--check", "--json", "--local-model"], ROOT)
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(output.getvalue())["ok"])
         create.assert_not_called()
@@ -277,7 +288,7 @@ class SetupWorkflowTests(unittest.TestCase):
 
     def test_installer_keeps_healthy_torch_and_rechecks_after_install(self):
         good = report()
-        for args in ([], ["--install-models"]):
+        for args in (["--local-model"], ["--local-model", "--install-models"]):
             with self.subTest(args=args):
                 code, install, check, create, _, _, _ = self.run_setup(args, hardware([gpu()]), [good, good], existing=True)
                 self.assertEqual(code, 0)
